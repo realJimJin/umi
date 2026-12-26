@@ -10,6 +10,7 @@ module testbench_lumi_rx_ready_stall;
     parameter PACKETS = 2;
     parameter RESPONSE = 0;
     parameter STALL = 1;
+    parameter STALL_AT = 0; // Number of packets to accept before applying backpressure
     localparam BYTES = DW/8;
     localparam LINK_BYTES = IOW/8;
     localparam HEADER = RESPONSE ? 12 : 20;
@@ -27,7 +28,8 @@ module testbench_lumi_rx_ready_stall;
     wire [31:0] req_cmd, resp_cmd;
     wire [63:0] req_dst, req_src, resp_dst;
     wire [DW-1:0] req_data, resp_data;
-    reg out_ready = (STALL == 0);
+    reg out_ready = 1;
+    reg stalled = 0;
     wire out_valid = RESPONSE ? resp_valid : req_valid;
     wire [31:0] out_cmd = RESPONSE ? resp_cmd : req_cmd;
     wire [63:0] out_dst = RESPONSE ? resp_dst : req_dst;
@@ -48,6 +50,7 @@ module testbench_lumi_rx_ready_stall;
     reg [BEATS*IOW-1:0] stream;
     integer beat, k;
     integer received = 0;
+    integer blocked = 0;
 
     initial begin
         stream = 0;
@@ -71,6 +74,8 @@ module testbench_lumi_rx_ready_stall;
         repeat (20) @(negedge clk);
         if (received != PACKETS)
             $fatal(1, "Received %0d of %0d packets", received, PACKETS);
+        if (blocked != STALL)
+            $fatal(1, "Blocked for %0d cycles, expected %0d", blocked, STALL);
         $display("PASS (%0d packets, IOW=%0d, DW=%0d, response=%0d, stall=%0d)",
                  PACKETS, IOW, DW, RESPONSE, STALL);
         $finish;
@@ -79,6 +84,9 @@ module testbench_lumi_rx_ready_stall;
     initial begin
         if (STALL != 0) begin
             wait (nreset);
+            wait (received == STALL_AT);
+            @(negedge clk);
+            out_ready = 0;
             wait (out_valid);
             repeat (STALL) @(posedge clk);
             @(negedge clk);
@@ -93,14 +101,23 @@ module testbench_lumi_rx_ready_stall;
     endfunction
 
     always @(posedge clk) begin
-        if (nreset && out_valid && out_ready) begin
+        if (nreset && (RESPONSE ? req_valid : resp_valid) !== 1'b0)
+            $fatal(1, "Unexpected packet on the other channel");
+        if (stalled && out_valid !== 1'b1)
+            $fatal(1, "VALID dropped while packet %0d was stalled", received);
+        stalled <= nreset && out_valid && !out_ready;
+        // Check the entire packet on every valid cycle, including while stalled.
+        if (nreset && out_valid) begin
             if (received >= PACKETS || out_cmd !== CMD ||
                 out_dst !== 64'h1000 + received*BYTES ||
                 (!RESPONSE && req_src !== 64'h4000 + received*BYTES) ||
                 out_data !== expected_data(received))
                 $fatal(1, "Packet %0d: dst=%h data=%h expected=%h",
                        received, out_dst, out_data, expected_data(received));
-            received = received+1;
+            if (out_ready)
+                received = received+1;
+            else
+                blocked = blocked+1;
         end
     end
 
